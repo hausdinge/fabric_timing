@@ -243,9 +243,17 @@ class ProgrammableProvider:
         ideal : frozenset
             Terminals entirely in unextracted views.
         """
+        # A net whose only terminal is a cell output carries no wire, so extraction omits it.
+        terminals: defaultdict[str, list[str]] = defaultdict(list)
+        for kind, pins in circuit.cells.values():
+            for pin, net in pins.items():
+                if net in missing:
+                    terminals[net].append(circuit.meta[kind][pin][0])
         for inst, (_, pins) in circuit.cells.items():
             for pin, net in pins.items():
-                if net in missing and f"{inst}/{pin}" not in ideal:
+                if net not in missing or f"{inst}/{pin}" in ideal:
+                    continue
+                if terminals[net] != ["output"] or net in circuit.pins:
                     raise ValueError(f"Missing selected SPEF net {net} at {inst}/{pin}")
 
     @staticmethod

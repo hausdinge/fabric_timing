@@ -115,6 +115,30 @@ def _daemon_decision() -> tuple[str, bool]:
     return SearchWorkers.unsafe(), SearchWorkers.forkable(4, "typ")
 
 
+def _crash_while_ignoring_term(during_search: bool) -> None:
+    """Crash one of three workers while ignoring SIGTERM, then exit 0 once the pool stopped.
+
+    Parameters
+    ----------
+    during_search : bool
+        Crash a worker in an active search instead of during startup.
+    """
+    os.setpgid(0, 0)  # the test can kill this process with its workers if the pool hangs
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    search = cast(MinimumSearch, SumSearch())
+    if not during_search:
+        SearchWorkers._ready = staticmethod(_exit_worker)  # type: ignore[method-assign]
+        with pytest.raises(BrokenProcessPool):
+            SearchWorkers.start(search, 3)
+    else:
+        with SearchWorkers.start(search, 3) as pool:
+            with pytest.raises(BrokenProcessPool):
+                pool.submit(_exit_worker).result()
+    assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
+    assert multiprocessing.active_children() == []
+    os._exit(0)
+
+
 def _gc_state() -> tuple[int, bool]:
     """Report the collector state of the calling process.
 
@@ -199,3 +223,21 @@ def test_failed_fork_leaves_no_worker(monkeypatch: pytest.MonkeyPatch, ignore_te
         signal.signal(signal.SIGTERM, handler)
     assert set(multiprocessing.active_children()) == before
     assert SearchWorkers.search is None
+
+
+@pytest.mark.skipif(bool(SearchWorkers.unsupported()), reason="search processes need fork")
+@pytest.mark.parametrize("during_search", [False, True])
+def test_worker_crash_with_ignored_term_stops(during_search: bool) -> None:
+    """Stop the pool after a worker crash even if the caller ignores SIGTERM."""
+    limit = 20.0  # seconds, far above the ~20 ms a working shutdown takes
+    child = multiprocessing.get_context("fork").Process(
+        target=_crash_while_ignoring_term, args=(during_search,)
+    )
+    child.start()
+    child.join(limit)
+    if child.is_alive():
+        assert child.pid is not None
+        os.killpg(child.pid, signal.SIGKILL)
+        child.join()
+        pytest.fail(f"pool still running {limit} s after a worker crash")
+    assert child.exitcode == 0

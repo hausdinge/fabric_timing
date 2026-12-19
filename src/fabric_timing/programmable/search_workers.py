@@ -2,6 +2,7 @@
 
 import gc
 import multiprocessing
+import signal
 import sys
 import threading
 import time
@@ -131,6 +132,8 @@ class SearchWorkers:
         collect : bool
             Whether the parent process had automatic collection enabled.
         """
+        # An inherited ignored SIGTERM would block pool shutdown after a worker crash.
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
         gc.freeze()
         if collect:
             gc.enable()

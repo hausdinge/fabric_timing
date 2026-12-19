@@ -303,6 +303,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("-j", "--jobs", type=int, default=4, help="Parallel sweep workers")
     parser.add_argument(
+        "--search-jobs",
+        type=int,
+        default=1,
+        help="Forked minimum-search processes, 1 searches serially",
+    )
+    parser.add_argument(
         "--mode", action="append", help="Select one named static configuration from the project"
     )
     parser.add_argument(
@@ -320,7 +326,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         project = _project(args)
         provider = _provider(args.adapter) if args.adapter else None
-        api = Characterizer(project, provider, jobs=args.jobs)
+        api = Characterizer(project, provider, jobs=args.jobs, search_jobs=args.search_jobs)
         result = api.generate(args.output, corners=tuple(args.corners) if args.corners else None)
     except (ImportError, ValueError, KeyError, TypeError, RuntimeError, OSError) as exc:
         parser.error(str(exc))

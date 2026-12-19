@@ -2,6 +2,7 @@
 
 import csv
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 
 from fabric_timing.domain.interface import Model, Pin
 from fabric_timing.export.artifacts import compressed_report
@@ -10,6 +11,7 @@ from fabric_timing.programmable.fixed_boundary import Boundary
 from fabric_timing.programmable.isolated_routes import RouteSweep
 from fabric_timing.programmable.minimum_search import Bounds, MinimumSearch, RegisterClocks
 from fabric_timing.programmable.route_circuit import RouteCircuit
+from fabric_timing.programmable.search_workers import Scope, SearchWorkers
 from fabric_timing.programmable.table_reduction import TableReduction
 
 
@@ -64,38 +66,24 @@ class RouteMeasurement:
             groups.setdefault(allowed, []).append(pin)
         return groups
 
-    def _bounds(
-        self, context: Context, registers: list[RegisterClocks]
-    ) -> tuple[dict[str, list[Bounds]], int]:
-        """Trace minimum paths for each reachable root and placement scope.
+    def _scopes(self, context: Context) -> list[Scope]:
+        """List each clock root's placement groups in the order the bounds merge.
 
         Parameters
         ----------
         context : Context
-            Cell libraries and clock list for this corner.
-        registers : list
-            Measured arrival and slew pairs by clock transition.
+            Project with the ordered clock list.
 
         Returns
         -------
-        tuple
-            Per-source bounds and number of edges in the shared graph.
+        list
+            Root, register seeds and the pins that use exactly that set.
         """
-        design = self.design
-        search = MinimumSearch(design, context.corner.libraries, design.register)
-        results = {}
-        for root in context.project.fabric.clocks:
-            groups = self._groups(root)
-            if not groups:
-                continue
-            # Restrict only the seeds. All physical receiver loads and all
-            # data arcs, including shortcuts omitted from samples, still apply.
-            rows: list[Bounds] = [{} for _ in registers]
-            for group, targets in groups.items():
-                for row, sample in zip(rows, registers, strict=True):
-                    row.update(search.evaluate({ff: sample[ff] for ff in group}, pins=targets))
-            results[root] = rows
-        return results, search.arc_count
+        return [
+            (root, group, targets)
+            for root in context.project.fabric.clocks
+            for group, targets in self._groups(root).items()
+        ]
 
     def measure(self, context: Context) -> Model:
         """Measure clock insertion and direct and programmable data paths.
@@ -132,7 +120,22 @@ class RouteMeasurement:
         boundary = Boundary(design, context.sta, corner, project.period_ns)
         points = list(grid.points())
         print(f"{corner.name}  sampling {len(points)} fixed and clock points", flush=True)
-        with ThreadPoolExecutor(context.jobs) as pool:
+        with ExitStack() as stack:
+            searches = None
+            scopes: list[Scope] = []
+            workers = 0
+            arcs = 0
+            if design.routes:
+                scopes = self._scopes(context)
+                workers = min(context.search_jobs, len(scopes) * len(grid.clock))
+            if SearchWorkers.forkable(workers, corner.name):
+                # Fork the search workers before any measurement thread starts.
+                search = MinimumSearch(design, corner.libraries, design.register)
+                arcs = search.arc_count
+                searches = SearchWorkers.start(search, workers)
+                # On an error, drop queued searches instead of finishing them.
+                stack.callback(searches.shutdown, cancel_futures=True)
+            pool = stack.enter_context(ThreadPoolExecutor(context.jobs))
             jobs = {
                 (i, j): pool.submit(boundary.measure, clk, data, load, check_clocks=i == j == 0)
                 for i, j, clk, data, load in points
@@ -143,7 +146,6 @@ class RouteMeasurement:
                 raise ValueError("Unexpected dependence of register clocks on external load")
             paths = {}
             bounds: dict[str, list[Bounds]] = {}
-            arcs = 0
             if design.routes:
                 routes = RouteSweep(design, context.sta, corner, project.period_ns)
                 print(
@@ -154,8 +156,15 @@ class RouteMeasurement:
                     (i, j): pool.submit(routes.measure, registers[i], slew, load)
                     for i, j, _, slew, load in points
                 }
-                # The search uses the complete graph, including unsampled mux inputs.
-                bounds, arcs = self._bounds(context, registers)
+                if searches is not None:
+                    bounds = SearchWorkers.parallel(searches, workers, scopes, registers)
+                    # Release the graph copies while the sweep continues.
+                    searches.shutdown()
+                else:
+                    # The search uses the complete graph, including unsampled mux inputs.
+                    search = MinimumSearch(design, corner.libraries, design.register)
+                    arcs = search.arc_count
+                    bounds = SearchWorkers.serial(search, scopes, registers)
                 for (i, j), task in tasks.items():
                     for mode, measurements in task.result().items():
                         paths[i, j, mode] = measurements

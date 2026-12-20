@@ -29,6 +29,8 @@ class Context:
         Destination for evidence to keep with the published model.
     jobs : int
         Maximum parallel measurement workers.
+    search_jobs : int, optional
+        Minimum-search processes. One searches in the measuring process.
     """
 
     project: Project
@@ -36,6 +38,7 @@ class Context:
     work: Path
     reports: Path
     jobs: int
+    search_jobs: int = 1
 
     @property
     def sta(self) -> Sta:

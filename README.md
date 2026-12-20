@@ -85,7 +85,7 @@ uv run fabric-timing examples/selectable/selectable_project.json --mode buffered
 uv run fabric-timing examples/owas/owas_project.json --adapter examples/owas -j 6 -o out/owas
 ~~~
 
-Omitting `-c` selects every JSON corner. Each point starts a fresh process. `-j` controls concurrent point measurements. The full OWAS example runs hundreds of OpenSTA processes. A release appears after all selected views link and the SDC assignments pass readback.
+Omitting `-c` selects every JSON corner. Each point starts a fresh process. `-j` controls concurrent point measurements. `--search-jobs` above one forks minimum-search processes, the default searches serially. The full OWAS example runs hundreds of OpenSTA processes. A release appears after all selected views link and the SDC assignments pass readback.
 
 | Example | Input | What to inspect |
 |---|---|---|

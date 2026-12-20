@@ -18,8 +18,9 @@ from fabric_timing import (
     RouteMeasurement,
 )
 from fabric_timing.programmable.liberty_tables import read_pins
-from fabric_timing.programmable.minimum_search import RegisterClocks
+from fabric_timing.programmable.minimum_search import Bounds, MinimumSearch, RegisterClocks
 from fabric_timing.programmable.route_circuit import Cells
+from fabric_timing.programmable.search_workers import SearchWorkers
 from tests.support.workspace import Workspace
 
 
@@ -129,6 +130,35 @@ def _clocks() -> list[RegisterClocks]:
     return [first, {**first, "b": (0.1, 1.5, 0.1, 0.1)}]
 
 
+def _bounds(
+    measurement: RouteMeasurement, context: Context, clocks: list[RegisterClocks]
+) -> tuple[dict[str, list[Bounds]], int]:
+    """Bound every scope serially and, where fork works, in one forked worker, which must agree.
+
+    Parameters
+    ----------
+    measurement : RouteMeasurement
+        Measurement holding the circuit.
+    context : Context
+        Cell libraries and clock list.
+    clocks : list
+        Synthetic register arrival and slew pairs.
+
+    Returns
+    -------
+    tuple
+        Per-source bounds and number of edges in the shared graph.
+    """
+    design = measurement.design
+    search = MinimumSearch(design, context.corner.libraries, design.register)
+    scopes = measurement._scopes(context)
+    bounds = SearchWorkers.serial(search, scopes, clocks)
+    if not SearchWorkers.unsupported():
+        with SearchWorkers.start(search, 1) as pool:
+            assert SearchWorkers.parallel(pool, 1, scopes, clocks) == bounds
+    return bounds, search.arc_count
+
+
 def test_local_registers_share_a_clock_without_affecting_other_pins(tmp_path: Path) -> None:
     """Retain unsampled local registers and keep disallowed registers out of each arc."""
     context = _context(tmp_path)
@@ -137,8 +167,8 @@ def test_local_registers_share_a_clock_without_affecting_other_pins(tmp_path: Pa
     full = RouteMeasurement(_circuit(local=False))
     assert local._groups("row") == {("a", "c"): ["i0", "o0"], ("b",): ["i1", "o1"]}
     assert len(full._groups("row")) == 1
-    scoped, arcs = local._bounds(context, clocks)
-    unrestricted, all_arcs = full._bounds(context, clocks)
+    scoped, arcs = _bounds(local, context, clocks)
+    unrestricted, all_arcs = _bounds(full, context, clocks)
     assert arcs == all_arcs > 0
     for edge in ("rise", "fall"):
         for row in scoped["row"]:
@@ -168,9 +198,9 @@ def test_excluded_capture_shortcuts_still_limit_hold(tmp_path: Path) -> None:
     context = _context(tmp_path)
     design = _circuit(local=True)
     assert all(step["out_net"] != "fast" for r in design.routes for step in r["steps"])
-    with_shortcut, _ = RouteMeasurement(design)._bounds(context, _clocks())
+    with_shortcut, _ = _bounds(RouteMeasurement(design), context, _clocks())
     cut = RouteMeasurement(_circuit(local=True, shortcut=False))
-    without_shortcut, _ = cut._bounds(context, _clocks())
+    without_shortcut, _ = _bounds(cut, context, _clocks())
     for root, table in with_shortcut.items():
         for row, control in zip(table, without_shortcut[root], strict=True):
             for key, (value, _) in row.items():

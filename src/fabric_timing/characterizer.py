@@ -56,10 +56,17 @@ class Characterizer:
         provider by default. External sources require an explicit provider.
     jobs : int, optional
         Maximum concurrent workers within each corner.
+    search_jobs : int, optional
+        Minimum-search processes within each corner. One searches serially.
     """
 
     def __init__(
-        self, project: Project, provider: Provider | None = None, *, jobs: int = 4
+        self,
+        project: Project,
+        provider: Provider | None = None,
+        *,
+        jobs: int = 4,
+        search_jobs: int = 1,
     ) -> None:
         """Select the measurement provider and validate the worker count.
 
@@ -71,9 +78,13 @@ class Characterizer:
             Custom adapter, if required by the configured source.
         jobs : int, optional
             Positive limit on concurrent workers.
+        search_jobs : int, optional
+            Positive limit on forked minimum-search processes.
         """
         if jobs < 1:
             raise ValueError("jobs must be positive")
+        if search_jobs < 1:
+            raise ValueError("search_jobs must be positive")
         if project.sampling is not None:
             if provider is not None:
                 raise ValueError("Choose either sampling or an external provider")
@@ -97,6 +108,7 @@ class Characterizer:
         self.project = project
         self.provider = provider
         self.jobs = jobs
+        self.search_jobs = search_jobs
 
     def measure(self, corner: Corner, work: Path, reports: Path) -> Model:
         """Measure one corner and save the validated tables and load limits.
@@ -123,7 +135,7 @@ class Characterizer:
         reports = Path(reports).resolve()
         work.mkdir(parents=True, exist_ok=True)
         reports.mkdir(parents=True, exist_ok=True)
-        context = Context(self.project, corner, work, reports, self.jobs)
+        context = Context(self.project, corner, work, reports, self.jobs, self.search_jobs)
         result = self.provider.measure(context)
         if result.name != self.project.fabric.top or result.grid != self.project.grid:
             raise ValueError("Wrong top or sweep returned by measurement provider")

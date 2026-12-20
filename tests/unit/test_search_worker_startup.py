@@ -1,16 +1,17 @@
 """Check startup failures, cleanup and the caller state of forked minimum-search workers."""
 
 import errno
-import functools
 import gc
 import multiprocessing
 import os
 import signal
 import threading
+import time
 from collections.abc import Callable
-from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from typing import cast
+from functools import partial
+from typing import TYPE_CHECKING, cast
+from unittest.mock import DEFAULT, Mock
 
 import pytest
 
@@ -18,74 +19,20 @@ from fabric_timing.programmable.minimum_search import MinimumSearch
 from fabric_timing.programmable.search_workers import SearchWorkers
 from tests.support.search_stub import SumSearch
 
-
-class _CallerOnly:
-    """Record calls of a gc function made by the test process and forward them."""
-
-    def __init__(self, real: Callable[[], None], name: str, calls: list[str]) -> None:
-        """Wrap one gc function.
-
-        Parameters
-        ----------
-        real : callable
-            Original gc function.
-        name : str
-            Name recorded for each call.
-        calls : list of str
-            Calls made by the test process.
-        """
-        self.real = real
-        self.name = name
-        self.calls = calls
-        self.caller = os.getpid()
-
-    def __call__(self) -> None:
-        """Record the call if the test process makes it, then run the original."""
-        if os.getpid() == self.caller:
-            self.calls.append(self.name)
-        self.real()
+if TYPE_CHECKING:
+    from multiprocessing.synchronize import Lock
 
 
-class _SpawnOnce:
-    """Fork the first worker normally and fail every further fork."""
+def _delay_one_worker(slot: "Lock") -> None:
+    """Hold back one child before it can reset its inherited signal handler.
 
-    def __init__(self) -> None:
-        """Keep the original method and count its calls."""
-        # Private CPython method that forks one worker, absent from the type stubs.
-        self.real: Callable[[ProcessPoolExecutor], None] = getattr(
-            ProcessPoolExecutor, "_spawn_process"
-        )
-        self.count = 0
-
-    def __get__(self, pool: ProcessPoolExecutor, owner: type | None = None) -> Callable[[], None]:
-        """Bind the replacement to a pool.
-
-        Parameters
-        ----------
-        pool : ProcessPoolExecutor
-            Pool starting its workers.
-        owner : type or None, optional
-            Unused owner class.
-
-        Returns
-        -------
-        callable
-            Spawn method of this pool.
-        """
-        return functools.partial(self.spawn, pool)
-
-    def spawn(self, pool: ProcessPoolExecutor) -> None:
-        """Fork one worker, or fail like an exhausted process table.
-
-        Parameters
-        ----------
-        pool : ProcessPoolExecutor
-            Pool starting its workers.
-        """
-        self.count += 1
-        if self.count > 1:
-            raise OSError(errno.EAGAIN, "fork failed")
-        self.real(pool)
+    Parameters
+    ----------
+    slot : Lock
+        Shared once-only claim on the delay across the forked children.
+    """
+    if slot.acquire(False):
+        time.sleep(0.1)
 
 
 def _exit_worker() -> None:
@@ -125,6 +72,10 @@ def _crash_while_ignoring_term(during_search: bool) -> None:
     """
     os.setpgid(0, 0)  # the test can kill this process with its workers if the pool hangs
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    # This hook lives only in the isolated test process. One worker would
+    # miss the executor's single SIGTERM if another could run immediately.
+    slot = multiprocessing.get_context("fork").Lock()
+    os.register_at_fork(after_in_child=partial(_delay_one_worker, slot))
     search = cast(MinimumSearch, SumSearch())
     if not during_search:
         SearchWorkers._ready = staticmethod(_exit_worker)  # type: ignore[method-assign]
@@ -190,27 +141,31 @@ def test_daemon_process_searches_serially() -> None:
 @pytest.mark.parametrize("collect", [True, False])
 def test_caller_gc_state_is_kept(monkeypatch: pytest.MonkeyPatch, collect: bool) -> None:
     """Never freeze or unfreeze in the caller and restore its collection setting."""
-    calls: list[str] = []
-    for name in ("freeze", "unfreeze"):
-        monkeypatch.setattr(gc, name, _CallerOnly(getattr(gc, name), name, calls))
-    if not collect:
-        gc.disable()
+    freeze, unfreeze = Mock(wraps=gc.freeze), Mock(wraps=gc.unfreeze)
+    monkeypatch.setattr(gc, "freeze", freeze)
+    monkeypatch.setattr(gc, "unfreeze", unfreeze)
+    previous = gc.isenabled()
+    (gc.enable if collect else gc.disable)()
     try:
         with SearchWorkers.start(cast(MinimumSearch, SumSearch()), 1) as pool:
             worker_frozen, worker_collect = pool.submit(_gc_state).result()
-        assert calls == []
+        # Forked workers record calls in their own copies of these mocks.
+        freeze.assert_not_called()
+        unfreeze.assert_not_called()
         assert gc.isenabled() == collect
         assert worker_frozen > 0
         assert worker_collect == collect
     finally:
-        gc.enable()
+        (gc.enable if previous else gc.disable)()
 
 
 @pytest.mark.skipif(bool(SearchWorkers.unsupported()), reason="search processes need fork")
 @pytest.mark.parametrize("ignore_term", [False, True])
 def test_failed_fork_leaves_no_worker(monkeypatch: pytest.MonkeyPatch, ignore_term: bool) -> None:
     """Stop the forked workers if a later fork fails, also workers that ignore SIGTERM."""
-    monkeypatch.setattr(ProcessPoolExecutor, "_spawn_process", _SpawnOnce())
+    # Allow one real fork, then simulate process exhaustion on the second.
+    fork = Mock(wraps=os.fork, side_effect=[DEFAULT, OSError(errno.EAGAIN, "fork failed")])
+    monkeypatch.setattr(os, "fork", fork)
     monkeypatch.setattr(SearchWorkers, "stop_seconds", 0.5)
     before = set(multiprocessing.active_children())
     handler = signal.getsignal(signal.SIGTERM)
@@ -221,6 +176,7 @@ def test_failed_fork_leaves_no_worker(monkeypatch: pytest.MonkeyPatch, ignore_te
             SearchWorkers.start(cast(MinimumSearch, SumSearch()), 3)
     finally:
         signal.signal(signal.SIGTERM, handler)
+    assert fork.call_count == 2
     assert set(multiprocessing.active_children()) == before
     assert SearchWorkers.search is None
 
@@ -229,7 +185,7 @@ def test_failed_fork_leaves_no_worker(monkeypatch: pytest.MonkeyPatch, ignore_te
 @pytest.mark.parametrize("during_search", [False, True])
 def test_worker_crash_with_ignored_term_stops(during_search: bool) -> None:
     """Stop the pool after a worker crash even if the caller ignores SIGTERM."""
-    limit = 20.0  # seconds, far above the ~20 ms a working shutdown takes
+    limit = 20.0  # Bound the entire subprocess, including executor shutdown.
     child = multiprocessing.get_context("fork").Process(
         target=_crash_while_ignoring_term, args=(during_search,)
     )

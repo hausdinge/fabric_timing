@@ -3,8 +3,12 @@
 import csv
 import gzip
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
+
+import pytest
 
 from fabric_timing import (
     Context,
@@ -17,6 +21,7 @@ from fabric_timing import (
     RouteCircuit,
     RouteMeasurement,
 )
+from fabric_timing.programmable.fixed_boundary import Boundary, Sample
 from fabric_timing.programmable.liberty_tables import read_pins
 from fabric_timing.programmable.minimum_search import Bounds, MinimumSearch, RegisterClocks
 from fabric_timing.programmable.route_circuit import Cells
@@ -208,3 +213,22 @@ def test_excluded_capture_shortcuts_still_limit_hold(tmp_path: Path) -> None:
                     assert value > control[key][0]
                 else:
                     assert value == control[key][0]
+
+
+def test_register_maps_are_shared_only_after_validation(tmp_path: Path) -> None:
+    """Share equal maps within one slew and reject register times that vary with load."""
+    context = _context(tmp_path)
+    measurement = RouteMeasurement(_circuit(local=False))
+    clocks = _clocks()
+    points = list(context.project.grid.points())
+    samples = [Sample(clocks[i].copy(), {}, {}) for i, *_ in points]
+    with ThreadPoolExecutor(1) as pool, patch.object(Boundary, "measure") as measure:
+        measure.side_effect = samples
+        grid, registers = measurement._boundary(context, pool)
+        assert registers == clocks
+        assert all(point.registers is registers[i] for (i, _), point in grid.items())
+
+        samples[-1] = Sample(clocks[0], {}, {})
+        measure.side_effect = samples
+        with pytest.raises(ValueError, match="dependence of register clocks"):
+            measurement._boundary(context, pool)

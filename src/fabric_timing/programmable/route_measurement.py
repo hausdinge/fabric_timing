@@ -12,7 +12,7 @@ from fabric_timing.programmable.isolated_routes import RouteSweep
 from fabric_timing.programmable.minimum_search import Bounds, MinimumSearch, RegisterClocks
 from fabric_timing.programmable.route_circuit import RouteCircuit
 from fabric_timing.programmable.search_workers import Scope, SearchWorkers
-from fabric_timing.programmable.table_reduction import TableReduction
+from fabric_timing.programmable.table_reduction import BoundaryGrid, TableReduction
 
 
 class RouteMeasurement:
@@ -85,6 +85,45 @@ class RouteMeasurement:
             for group, targets in self._groups(root).items()
         ]
 
+    def _boundary(
+        self, context: Context, pool: ThreadPoolExecutor
+    ) -> tuple[BoundaryGrid, list[RegisterClocks]]:
+        """Measure fixed paths and retain one register clock map per clock slew.
+
+        Parameters
+        ----------
+        context : Context
+            Corner and measurement grid.
+        pool : ThreadPoolExecutor
+            OpenSTA sweep workers.
+
+        Returns
+        -------
+        tuple
+            Fixed boundary samples and the verified register maps in clock order.
+        """
+        project, corner = context.project, context.corner
+        boundary = Boundary(self.design, context.sta, corner, project.period_ns)
+        points = list(project.grid.points())
+        print(f"{corner.name}  sampling {len(points)} fixed and clock points", flush=True)
+        jobs = {
+            (i, j): pool.submit(boundary.measure, clk, data, load, check_clocks=i == j == 0)
+            for i, j, clk, data, load in points
+        }
+        samples: BoundaryGrid = {}
+        registers: list[RegisterClocks] = []
+        # Grid order puts the reference load first for each clock slew.
+        for (i, j), job in jobs.items():
+            sample = job.result()
+            if j == 0:
+                registers.append(sample.registers)
+            elif sample.registers != registers[i]:
+                raise ValueError("Unexpected dependence of register clocks on external load")
+            else:
+                sample.registers = registers[i]
+            samples[i, j] = sample
+        return samples, registers
+
     def measure(self, context: Context) -> Model:
         """Measure clock insertion and direct and programmable data paths.
 
@@ -117,35 +156,19 @@ class RouteMeasurement:
         context.pulses(
             model, context.work / "boundary.v", context.work / "boundary.spef", "boundary"
         )
-        boundary = Boundary(design, context.sta, corner, project.period_ns)
-        points = list(grid.points())
-        print(f"{corner.name}  sampling {len(points)} fixed and clock points", flush=True)
-        with ExitStack() as stack:
+        scopes = self._scopes(context) if design.routes else []
+        workers = min(context.search_jobs, len(scopes) * len(grid.clock))
+        paths = {}
+        bounds: dict[str, list[Bounds]] = {}
+        arcs = 0
+        # The thread pool starts its threads only on the first boundary submission.
+        with ThreadPoolExecutor(context.jobs) as pool, ExitStack() as cleanup:
             searches = None
-            scopes: list[Scope] = []
-            workers = 0
-            arcs = 0
-            if design.routes:
-                scopes = self._scopes(context)
-                workers = min(context.search_jobs, len(scopes) * len(grid.clock))
             if SearchWorkers.forkable(workers, corner.name):
-                # Fork the search workers before any measurement thread starts.
                 search = MinimumSearch(design, corner.libraries, design.register)
-                arcs = search.arc_count
                 searches = SearchWorkers.start(search, workers)
-                # On an error, drop queued searches instead of finishing them.
-                stack.callback(searches.shutdown, cancel_futures=True)
-            pool = stack.enter_context(ThreadPoolExecutor(context.jobs))
-            jobs = {
-                (i, j): pool.submit(boundary.measure, clk, data, load, check_clocks=i == j == 0)
-                for i, j, clk, data, load in points
-            }
-            samples = {k: f.result() for k, f in jobs.items()}
-            registers = [samples[i, 0].registers for i in range(len(grid.clock))]
-            if any(pt.registers != registers[i] for (i, _), pt in samples.items()):
-                raise ValueError("Unexpected dependence of register clocks on external load")
-            paths = {}
-            bounds: dict[str, list[Bounds]] = {}
+                cleanup.callback(searches.shutdown, cancel_futures=True)
+            samples, registers = self._boundary(context, pool)
             if design.routes:
                 routes = RouteSweep(design, context.sta, corner, project.period_ns)
                 print(
@@ -154,17 +177,17 @@ class RouteMeasurement:
                 )
                 tasks = {
                     (i, j): pool.submit(routes.measure, registers[i], slew, load)
-                    for i, j, _, slew, load in points
+                    for i, j, _, slew, load in grid.points()
                 }
                 if searches is not None:
                     bounds = SearchWorkers.parallel(searches, workers, scopes, registers)
-                    # Release the graph copies while the sweep continues.
-                    searches.shutdown()
+                    cleanup.close()
                 else:
-                    # The search uses the complete graph, including unsampled mux inputs.
+                    # Overlap serial graph construction with the OpenSTA sweep.
                     search = MinimumSearch(design, corner.libraries, design.register)
-                    arcs = search.arc_count
                     bounds = SearchWorkers.serial(search, scopes, registers)
+                arcs = search.arc_count
+                del search  # The remaining sweep and table reduction only need the bounds.
                 for (i, j), task in tasks.items():
                     for mode, measurements in task.result().items():
                         paths[i, j, mode] = measurements
@@ -175,7 +198,7 @@ class RouteMeasurement:
             boundary_pins=len(design.direct),
             programmable_pins=len(design.programmable),
             sampled_paths=len(design.routes),
-            sampled_grid_points=len(points),
+            sampled_grid_points=len(samples),
             minimum_search_arcs=arcs,
             mode="registered plus isolated selected routes",
         )

@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 from collections import deque
+from collections.abc import Iterator
 from concurrent.futures import Future, ProcessPoolExecutor
 from multiprocessing.process import BaseProcess
 from typing import ClassVar, TypeAlias
@@ -23,6 +24,8 @@ class SearchWorkers:
     search: ClassVar[MinimumSearch | None] = None
     # Queries in flight per worker, enough to keep each busy while the oldest result merges.
     queries_per_worker: ClassVar[int] = 2
+    # Bound the wait if a peer dies before reaching the startup barrier.
+    startup_seconds: ClassVar[float] = 30.0
     # Seconds terminated workers get to exit before they are killed.
     stop_seconds: ClassVar[float] = 5.0
 
@@ -99,24 +102,25 @@ class SearchWorkers:
         """
         if reason := SearchWorkers.unsafe():
             raise RuntimeError(f"Cannot fork search workers: {reason}")
-        before = set(multiprocessing.active_children())
+        context = multiprocessing.get_context("fork")
+        ready = context.Barrier(workers, timeout=SearchWorkers.startup_seconds)
         collect = gc.isenabled()
-        # No collection may write to the inherited graph before each worker freezes it.
+        pool = ProcessPoolExecutor(
+            workers,
+            mp_context=context,
+            initializer=SearchWorkers._initialize,
+            initargs=(collect, ready),
+        )
+        before = set(multiprocessing.active_children())
+        # The first submit forks all workers. Keep the collector off the shared
+        # graph until the children have frozen it, then drop the parent's binding.
         gc.disable()
         SearchWorkers.search = search
         try:
-            pool = ProcessPoolExecutor(
-                workers,
-                mp_context=multiprocessing.get_context("fork"),
-                initializer=SearchWorkers._freeze,
-                initargs=(collect,),
-            )
-            try:
-                # With fork, the first task starts every worker, before the pool's own thread.
-                pool.submit(SearchWorkers._ready).result()
-            except BaseException:
-                SearchWorkers._stop(pool, before)
-                raise
+            pool.submit(SearchWorkers._ready).result()
+        except BaseException:
+            SearchWorkers._stop(pool, before)
+            raise
         finally:
             SearchWorkers.search = None
             if collect:
@@ -124,16 +128,33 @@ class SearchWorkers:
         return pool
 
     @staticmethod
+    def _initialize(collect: bool, ready: threading.Barrier) -> None:
+        """Wait for every worker to accept termination before running even the first task.
+
+        Parameters
+        ----------
+        collect : bool
+            Whether the caller has automatic collection enabled.
+        ready : threading.Barrier
+            Interprocess barrier shared by this pool's workers.
+        """
+        SearchWorkers._freeze(collect)
+        # On a crash the executor sends SIGTERM only once. A slow sibling
+        # must have restored its handler before another can take a task.
+        ready.wait()
+
+    @staticmethod
     def _freeze(collect: bool) -> None:
-        """Keep this worker's collector off the inherited graph to preserve shared pages.
+        """Restore worker signal handling and keep the inherited graph on shared pages.
 
         Parameters
         ----------
         collect : bool
             Whether the parent process had automatic collection enabled.
         """
-        # An inherited ignored SIGTERM would block pool shutdown after a worker crash.
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        if hasattr(signal, "pthread_sigmask"):
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
         gc.freeze()
         if collect:
             gc.enable()
@@ -186,6 +207,33 @@ class SearchWorkers:
         return SearchWorkers.search.evaluate(regs, pins=pins)
 
     @staticmethod
+    def _queries(
+        scopes: list[Scope], registers: list[RegisterClocks], results: dict[str, list[Bounds]]
+    ) -> Iterator[tuple[Bounds, RegisterClocks, list[str]]]:
+        """Build one query at a time in the same order for both execution modes.
+
+        Parameters
+        ----------
+        scopes : list
+            Clock roots, eligible registers and target pins.
+        registers : list
+            Register times at each clock slew.
+        results : dict
+            Destination rows shared by groups on the same clock root.
+
+        Yields
+        ------
+        tuple
+            Destination row, register seeds and pins for one search.
+        """
+        for root, group, targets in scopes:
+            if root not in results:
+                results[root] = [{} for _ in registers]
+            for row, sample in zip(results[root], registers, strict=True):
+                # Only restrict the seeds. All receiver loads and unsampled arcs still apply.
+                yield row, {ff: sample[ff] for ff in group}, targets
+
+    @staticmethod
     def serial(
         search: MinimumSearch, scopes: list[Scope], registers: list[RegisterClocks]
     ) -> dict[str, list[Bounds]]:
@@ -205,13 +253,9 @@ class SearchWorkers:
         dict
             Per-source bounds in clock order.
         """
-        # Restrict only the seeds. All physical receiver loads and all
-        # data arcs, including shortcuts omitted from samples, still apply.
         results: dict[str, list[Bounds]] = {}
-        for root, group, targets in scopes:
-            rows = results.setdefault(root, [{} for _ in registers])
-            for row, sample in zip(rows, registers, strict=True):
-                row.update(search.evaluate({ff: sample[ff] for ff in group}, pins=targets))
+        for row, seeds, targets in SearchWorkers._queries(scopes, registers, results):
+            row.update(search.evaluate(seeds, pins=targets))
         return results
 
     @staticmethod
@@ -241,16 +285,13 @@ class SearchWorkers:
         """
         results: dict[str, list[Bounds]] = {}
         pending: deque[tuple[Bounds, Future[Bounds]]] = deque()
-        for root, group, targets in scopes:
-            rows = results.setdefault(root, [{} for _ in registers])
-            for row, sample in zip(rows, registers, strict=True):
-                if len(pending) >= SearchWorkers.queries_per_worker * workers:
-                    done, job = pending.popleft()
-                    done.update(job.result())
-                regs = {ff: sample[ff] for ff in group}
-                pending.append((row, pool.submit(SearchWorkers.evaluate, regs, targets)))
-        # Merge in submission order, which is the order of the serial search.
-        while pending:
-            done, job = pending.popleft()
-            done.update(job.result())
+        limit = SearchWorkers.queries_per_worker * workers
+        for row, seeds, targets in SearchWorkers._queries(scopes, registers, results):
+            pending.append((row, pool.submit(SearchWorkers.evaluate, seeds, targets)))
+            if len(pending) >= limit:
+                done, job = pending.popleft()
+                done.update(job.result())
+        # Drain the final batch in submission order to preserve register tie breaking.
+        for row, job in pending:
+            row.update(job.result())
         return results

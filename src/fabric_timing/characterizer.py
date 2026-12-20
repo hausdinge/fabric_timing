@@ -55,7 +55,7 @@ class Characterizer:
         Measurement implementation. Structural netlists use the built-in
         provider by default. External sources require an explicit provider.
     jobs : int, optional
-        Maximum concurrent workers within each corner.
+        Maximum concurrent OpenSTA measurements within each corner.
     search_jobs : int, optional
         Minimum-search processes within each corner. One searches serially.
     """
@@ -77,7 +77,7 @@ class Characterizer:
         provider : Provider or None, optional
             Custom adapter, if required by the configured source.
         jobs : int, optional
-            Positive limit on concurrent workers.
+            Positive limit on concurrent OpenSTA measurements.
         search_jobs : int, optional
             Positive limit on forked minimum-search processes.
         """

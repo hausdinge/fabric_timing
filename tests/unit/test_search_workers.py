@@ -5,10 +5,12 @@ import os
 import signal
 import sys
 from collections.abc import Callable, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import cast
+from unittest.mock import Mock
 
 import pytest
 
@@ -42,16 +44,15 @@ class _Dying:
         return {}
 
 
+@dataclass
 class _Counting:
-    """Run queries in this process and record how many results were never collected."""
+    """Run queries immediately and count results waiting for collection."""
 
-    def __init__(self) -> None:
-        """Start with no outstanding queries."""
-        self.outstanding = 0
-        self.peak = 0
+    outstanding: int = 0
+    peak: int = 0
 
-    def submit(self, fn: Callable[..., Bounds], /, *args: object) -> Future[Bounds]:
-        """Evaluate at once but count the query until its result is read.
+    def submit(self, fn: Callable[..., Bounds], /, *args: object) -> "_Tracked":
+        """Count a query until its result is read.
 
         Parameters
         ----------
@@ -62,37 +63,23 @@ class _Counting:
 
         Returns
         -------
-        Future
-            Finished future that releases its count when read.
+        _Tracked
+            Result that releases its count when read.
         """
-        future = _Tracked(self)
-        future.set_result(fn(*args))
         self.outstanding += 1
         self.peak = max(self.peak, self.outstanding)
-        return future
+        return _Tracked(self, fn(*args))
 
 
-class _Tracked(Future[Bounds]):
-    """Release one outstanding query of its pool when the result is read."""
+@dataclass
+class _Tracked:
+    """Track a completed query until the caller consumes it."""
 
-    def __init__(self, pool: _Counting) -> None:
-        """Remember the pool that counts this query.
+    pool: _Counting
+    bounds: Bounds
 
-        Parameters
-        ----------
-        pool : _Counting
-            Pool recording outstanding queries.
-        """
-        super().__init__()
-        self.pool = pool
-
-    def result(self, timeout: float | None = None) -> Bounds:
+    def result(self) -> Bounds:
         """Return the bound and release the count.
-
-        Parameters
-        ----------
-        timeout : float or None, optional
-            Unused, the result is already set.
 
         Returns
         -------
@@ -100,29 +87,7 @@ class _Tracked(Future[Bounds]):
             Stored bound.
         """
         self.pool.outstanding -= 1
-        return super().result(timeout)
-
-
-def _fork_and_spawn() -> list[str]:
-    """Report a platform with fork.
-
-    Returns
-    -------
-    list of str
-        Available start methods.
-    """
-    return ["fork", "spawn"]
-
-
-def _spawn_only() -> list[str]:
-    """Report a platform without fork.
-
-    Returns
-    -------
-    list of str
-        Available start methods.
-    """
-    return ["spawn"]
+        return self.bounds
 
 
 def _scopes() -> list[Scope]:
@@ -192,7 +157,8 @@ def test_unsafe_fork_searches_serially(
 ) -> None:
     """Search in the calling process by default, from a thread, without fork and on macOS."""
     monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(multiprocessing, "get_all_start_methods", _fork_and_spawn)
+    methods = Mock(return_value=["fork", "spawn"])
+    monkeypatch.setattr(multiprocessing, "get_all_start_methods", methods)
     assert SearchWorkers.forkable(4, "typ")
     assert not SearchWorkers.forkable(1, "typ")
     assert capsys.readouterr().out == ""
@@ -202,7 +168,7 @@ def test_unsafe_fork_searches_serially(
     monkeypatch.setattr(sys, "platform", "darwin")
     assert not SearchWorkers.forkable(4, "typ")
     assert "fork is unsafe on macOS" in capsys.readouterr().out
-    monkeypatch.setattr(multiprocessing, "get_all_start_methods", _spawn_only)
+    methods.return_value = ["spawn"]
     assert not SearchWorkers.forkable(4, "typ")
     assert "fork is unavailable" in capsys.readouterr().out
 
@@ -228,7 +194,7 @@ def test_pending_queries_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     scopes: list[Scope] = [("north", (f"n{i}",), [f"p{i}"]) for i in range(20)]
     registers = [{f"n{i}": (float(i + k), 0.0, 0.0, 0.0) for i in range(20)} for k in (0, 10)]
     pool = _Counting()
-    result = SearchWorkers.parallel(cast(Any, pool), 3, scopes, registers)
+    result = SearchWorkers.parallel(cast(ProcessPoolExecutor, pool), 3, scopes, registers)
     assert result == SearchWorkers.serial(cast(MinimumSearch, SumSearch()), scopes, registers)
     assert pool.peak == 3 * SearchWorkers.queries_per_worker
     assert pool.outstanding == 0

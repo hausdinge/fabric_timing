@@ -224,14 +224,28 @@ The data and load settings stay fixed throughout the process. Each worker
 buffers the report for both modes. For large route sets, reduce `-j` to
 limit the number of reports held in memory at once.
 
-The minimum search runs in the calling process by default.
-`--search-jobs N` above one, or `search_jobs=N` for `Characterizer`,
-forks up to N worker processes while the sweep continues. They are
-forked before the sweep starts and share the search graph with the main
-process, but each still adds memory. If fork is unavailable or unsafe,
-as on Windows and macOS, another thread already runs, or the caller is a
-daemon process such as a `multiprocessing.Pool` worker, the search stays
-serial and prints why.
+### Parallel search and memory use
+
+The minimum search runs in the calling process by default. To run it in
+parallel, set `--search-jobs N` or pass `search_jobs=N` to `Characterizer`
+with N greater than one.
+This limit is independent of the OpenSTA sweep limit (`-j` or `jobs`).
+For example, `jobs=4, search_jobs=2` can run four measurements alongside
+two search processes. Each extra worker needs memory for its own traversal.
+
+Workers inherit the graph before the first OpenSTA sweep thread starts.
+Each worker restores its own termination signal handling. All workers
+must finish initialization before the first query can run. If a worker
+waits 30 seconds for its peers, startup fails. On macOS, on systems without
+`fork`, in daemon processes and when other threads are running, the search
+stays serial and reports why.
+
+The sweep checks that register clock times agree across loads and keeps one
+map per clock slew. Parallel search queues at most two queries per worker
+and merges the results in serial order. After computing the bounds, the
+tool releases the search graph before writing reports and reducing tables.
+
+### Read the timing results
 
 For each clock and data edge, setup and late output timing use the
 largest measured requirement or delay across the samples. For hold and
